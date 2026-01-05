@@ -1,0 +1,12 @@
+# NetworkChat optional dependencies (install if you need these features)
+#
+# Base chat/file transfer uses only Python stdlib.
+#
+# PySide6 GUI (Qt):
+PySide6>=6.6.0
+#
+# JPG/JPEG image preview in GUI:
+Pillow>=10.0.0
+
+# Voice messages (record WAV via microphone):
+sounddevice>=0.4.6

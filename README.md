@@ -16,7 +16,14 @@ Python 实现的局域网 Client/Server 聊天程序，使用 TCP 套接字通�
 ## 运行环境
 
 - Python 3.9+（建议 3.10/3.11）
-- 无第三方依赖
+- 无第三方依赖（基础聊天/文件/图片预览）
+
+### 可选：音视频在 GUI 内播放
+
+若需要在 GUI 程序内直接播放音视频（不依赖系统默认播放器窗口），需要：
+
+- 安装 VLC（提供 libvlc）
+- 安装 Python 绑定：`pip install python-vlc`
 
 ## 快速开始（Windows / Linux / openEuler 均可）
 

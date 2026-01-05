@@ -6,8 +6,10 @@ import socket
 import threading
 import base64
 import time
+import queue
 from typing import Optional, Callable, List, Dict
 from pathlib import Path
+from dataclasses import dataclass
 
 import sys
 import os
@@ -48,6 +50,16 @@ class ChatClient:
         self.on_file_start: Optional[Callable[[FileTransferInfo], None]] = None
         self.on_file_progress: Optional[Callable[[FileTransferInfo], None]] = None
         self.on_file_complete: Optional[Callable[[FileTransferInfo], None]] = None
+
+        # === 语音聊天（可选依赖 sounddevice） ===
+        self._voice_sending = False
+        self._voice_target = "all"
+        self._voice_send_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=50)
+        self._voice_send_thread: Optional[threading.Thread] = None
+        self._voice_input_stream = None
+        self._voice_seq = 0
+
+        self._voice_sessions: Dict[str, "VoiceSession"] = {}
         
         # 设置文件处理器回调
         self.file_handler.on_progress = self._on_file_progress
@@ -112,6 +124,12 @@ class ChatClient:
         
         self.connected = False
         self.logged_in = False
+
+        # 停止语音
+        try:
+            self.stop_voice()
+        except Exception:
+            pass
         
         if self.socket:
             try:
@@ -307,6 +325,12 @@ class ChatClient:
             self._handle_file_data(payload)
         elif msg_type == MessageType.FILE_END:
             self._handle_file_end(payload)
+        elif msg_type == MessageType.VOICE_START:
+            self._handle_voice_start(payload)
+        elif msg_type == MessageType.VOICE_DATA:
+            self._handle_voice_data(payload)
+        elif msg_type == MessageType.VOICE_END:
+            self._handle_voice_end(payload)
     
     def _handle_ack(self, payload):
         """处理确认消息"""
@@ -445,3 +469,305 @@ class ChatClient:
             self.on_error(error)
         else:
             print(f"[Error] {error}")
+
+
+@dataclass
+class VoiceSession:
+    sender: str
+    sample_rate: int
+    channels: int
+    queue: "queue.Queue[bytes]"
+    output_stream: object
+    thread: threading.Thread
+    running: bool = True
+
+
+def _require_sounddevice():
+    try:
+        import sounddevice as sd  # type: ignore
+
+        return sd
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError("未安装 sounddevice。请执行: pip install sounddevice") from e
+
+
+def _pcm_format() -> str:
+    # Use 16-bit signed PCM
+    return "int16"
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _unb64(s: str) -> bytes:
+    return base64.b64decode(s.encode("ascii"))
+
+
+def _clamp_target(target: str) -> str:
+    t = (target or "all").strip() or "all"
+    return t
+
+
+def _default_voice_params():
+    return 16000, 1
+
+
+def _is_dict(payload) -> bool:
+    return isinstance(payload, dict)
+
+
+def _payload_get(payload, key: str, default=None):
+    if isinstance(payload, dict):
+        return payload.get(key, default)
+    return default
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _safe_int(v, default: int) -> int:
+    try:
+        return int(v)
+    except Exception:
+        return default
+
+
+def _safe_str(v, default: str = "") -> str:
+    try:
+        return str(v)
+    except Exception:
+        return default
+
+
+def _make_voice_start_payload(sender: str, target: str, sample_rate: int, channels: int) -> dict:
+    return {
+        "from": sender,
+        "to": target,
+        "sr": sample_rate,
+        "ch": channels,
+        "fmt": _pcm_format(),
+        "ts": _now_ms(),
+    }
+
+
+def _make_voice_data_payload(sender: str, target: str, seq: int, data_bytes: bytes) -> dict:
+    return {
+        "from": sender,
+        "to": target,
+        "seq": seq,
+        "fmt": _pcm_format(),
+        "data": _b64(data_bytes),
+    }
+
+
+def _make_voice_end_payload(sender: str, target: str) -> dict:
+    return {
+        "from": sender,
+        "to": target,
+        "ts": _now_ms(),
+    }
+
+
+def _queue_put_drop(q: "queue.Queue[bytes]", data: bytes):
+    try:
+        q.put_nowait(data)
+    except queue.Full:
+        # Drop oldest to keep latency low
+        try:
+            _ = q.get_nowait()
+        except Exception:
+            pass
+        try:
+            q.put_nowait(data)
+        except Exception:
+            pass
+
+
+def _queue_get(q: "queue.Queue[bytes]", timeout: float = 0.2) -> Optional[bytes]:
+    try:
+        return q.get(timeout=timeout)
+    except queue.Empty:
+        return None
+
+
+def _start_output_stream(sd, sample_rate: int, channels: int):
+    stream = sd.RawOutputStream(samplerate=sample_rate, channels=channels, dtype=_pcm_format())
+    stream.start()
+    return stream
+
+
+def _start_input_stream(sd, sample_rate: int, channels: int, on_chunk):
+    def callback(indata, frames, time_info, status):  # noqa: ANN001
+        if status:
+            # avoid noisy exceptions; best-effort
+            pass
+        try:
+            on_chunk(bytes(indata))
+        except Exception:
+            pass
+
+    stream = sd.RawInputStream(samplerate=sample_rate, channels=channels, dtype=_pcm_format(), callback=callback)
+    stream.start()
+    return stream
+
+
+def _stop_stream(stream):
+    try:
+        stream.stop()
+    except Exception:
+        pass
+    try:
+        stream.close()
+    except Exception:
+        pass
+
+
+def _voice_playback_worker(session: "VoiceSession"):
+    while session.running:
+        chunk = _queue_get(session.queue)
+        if not chunk:
+            continue
+        try:
+            session.output_stream.write(chunk)
+        except Exception:
+            # Stop on playback error
+            session.running = False
+            break
+
+
+# ---- ChatClient voice methods (monkey-patched style inside same module) ----
+
+def _client_start_voice(self: ChatClient, target: str = "all") -> bool:
+    if not (self.connected and self.logged_in):
+        return False
+
+    if self._voice_sending:
+        return True
+
+    sd = _require_sounddevice()
+    sample_rate, channels = _default_voice_params()
+
+    self._voice_target = _clamp_target(target)
+    self._voice_sending = True
+    self._voice_seq = 0
+
+    # Send VOICE_START
+    start_payload = _make_voice_start_payload(self.username, self._voice_target, sample_rate, channels)
+    self._send(Protocol.pack_message(MessageType.VOICE_START, start_payload))
+
+    def on_chunk(data_bytes: bytes):
+        if not self._voice_sending:
+            return
+        _queue_put_drop(self._voice_send_queue, data_bytes)
+
+    # Start microphone capture
+    self._voice_input_stream = _start_input_stream(sd, sample_rate, channels, on_chunk)
+
+    # Sender thread
+    def sender_loop():
+        while self._voice_sending and self.connected:
+            chunk = _queue_get(self._voice_send_queue)
+            if not chunk:
+                continue
+            payload = _make_voice_data_payload(self.username, self._voice_target, self._voice_seq, chunk)
+            self._voice_seq += 1
+            self._send(Protocol.pack_message(MessageType.VOICE_DATA, payload))
+
+    self._voice_send_thread = threading.Thread(target=sender_loop, daemon=True)
+    self._voice_send_thread.start()
+    return True
+
+
+def _client_stop_voice(self: ChatClient) -> None:
+    if not self._voice_sending:
+        return
+
+    self._voice_sending = False
+    try:
+        _stop_stream(self._voice_input_stream)
+    finally:
+        self._voice_input_stream = None
+
+    # best-effort end
+    try:
+        end_payload = _make_voice_end_payload(self.username, self._voice_target)
+        self._send(Protocol.pack_message(MessageType.VOICE_END, end_payload))
+    except Exception:
+        pass
+
+
+def _client_handle_voice_start(self: ChatClient, payload):
+    sd = _require_sounddevice()
+    sender = _safe_str(_payload_get(payload, "from", ""))
+    if not sender:
+        return
+    if sender == (self.username or ""):
+        return
+
+    sample_rate = _safe_int(_payload_get(payload, "sr", 16000), 16000)
+    channels = _safe_int(_payload_get(payload, "ch", 1), 1)
+
+    # If already exists, reset
+    old = self._voice_sessions.pop(sender, None)
+    if old:
+        old.running = False
+        _stop_stream(old.output_stream)
+
+    q: "queue.Queue[bytes]" = queue.Queue(maxsize=100)
+    out = _start_output_stream(sd, sample_rate, channels)
+    session = VoiceSession(sender=sender, sample_rate=sample_rate, channels=channels, queue=q, output_stream=out, thread=None)  # type: ignore[arg-type]
+    t = threading.Thread(target=_voice_playback_worker, args=(session,), daemon=True)
+    session.thread = t
+    self._voice_sessions[sender] = session
+    t.start()
+
+
+def _client_handle_voice_data(self: ChatClient, payload):
+    if not _is_dict(payload):
+        return
+    sender = _safe_str(payload.get("from", ""))
+    if not sender or sender == (self.username or ""):
+        return
+
+    data_b64 = payload.get("data")
+    if not data_b64:
+        return
+
+    session = self._voice_sessions.get(sender)
+    if not session:
+        # No start received; create default session
+        try:
+            self._handle_voice_start({"from": sender, "sr": 16000, "ch": 1})
+        except Exception:
+            return
+        session = self._voice_sessions.get(sender)
+        if not session:
+            return
+
+    try:
+        chunk = _unb64(data_b64)
+    except Exception:
+        return
+
+    _queue_put_drop(session.queue, chunk)
+
+
+def _client_handle_voice_end(self: ChatClient, payload):
+    sender = _safe_str(_payload_get(payload, "from", ""))
+    if not sender:
+        return
+    session = self._voice_sessions.pop(sender, None)
+    if not session:
+        return
+    session.running = False
+    _stop_stream(session.output_stream)
+
+
+# Bind methods onto ChatClient
+ChatClient.start_voice = _client_start_voice  # type: ignore[attr-defined]
+ChatClient.stop_voice = _client_stop_voice  # type: ignore[attr-defined]
+ChatClient._handle_voice_start = _client_handle_voice_start  # type: ignore[attr-defined]
+ChatClient._handle_voice_data = _client_handle_voice_data  # type: ignore[attr-defined]
+ChatClient._handle_voice_end = _client_handle_voice_end  # type: ignore[attr-defined]

@@ -37,6 +37,11 @@ class MessageType(IntEnum):
     # 私聊消息
     PRIVATE_MSG = 0x40     # 私聊消息
 
+    # 语音聊天（PCM 分块流式传输）
+    VOICE_START = 0x50     # 语音开始
+    VOICE_DATA = 0x51      # 语音数据块
+    VOICE_END = 0x52       # 语音结束
+
 
 class Protocol:
     """

@@ -115,9 +115,37 @@ class ChatServer:
             self._handle_file_data(handler, message)
         elif msg_type == MessageType.FILE_END:
             self._handle_file_end(handler, message)
+        elif msg_type in (MessageType.VOICE_START, MessageType.VOICE_DATA, MessageType.VOICE_END):
+            self._handle_voice(handler, message)
         elif msg_type == MessageType.HEARTBEAT:
             # 心跳包，回复ACK
             handler.send_message(MessageType.ACK, {"type": "heartbeat"})
+
+    def _forward_to_target(self, sender: str, target: str, data: bytes):
+        """按 target 转发给客户端（all: 广播给除发送者外所有人；否则私发给目标用户）。"""
+        if target == "all":
+            with self.clients_lock:
+                for username, client in self.clients.items():
+                    if username != sender:
+                        client.send(data)
+            return
+
+        with self.clients_lock:
+            target_handler = self.clients.get(target)
+        if target_handler:
+            target_handler.send(data)
+        else:
+            # 语音/文件等实时数据：目标不在线直接忽略（或可回错误）
+            pass
+
+    def _handle_voice(self, handler: ClientHandler, message: Message):
+        """处理语音消息：原样转发 payload。"""
+        payload = message.payload if isinstance(message.payload, dict) else {}
+        sender = handler.username
+        target = payload.get("to", "all")
+
+        data = Protocol.pack_message(message.msg_type, payload)
+        self._forward_to_target(sender, target, data)
     
     def _handle_login(self, handler: ClientHandler, message: Message):
         """处理用户登录"""
