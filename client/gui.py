@@ -58,6 +58,8 @@ class ChatGuiApp:
         self.status_var = tk.StringVar(value="未连接")
         self.file_status_var = tk.StringVar(value="")
 
+        self._broadcast_label = "all (广播)"
+
         # 绑定回调（注意：这些回调会在接收线程中被调用，不能直接更新 Tk 组件）
         self.client.on_message = lambda m: self._ui_queue.put(UiEvent("message", m))
         self.client.on_user_list = lambda users: self._ui_queue.put(UiEvent("users", users))
@@ -280,7 +282,12 @@ class ChatGuiApp:
         if not selection:
             return
         user = self.users_list.get(selection[0])
-        if user:
+        if not user:
+            return
+
+        if user == self._broadcast_label:
+            self.target_var.set("all")
+        else:
             self.target_var.set(user)
 
     def _on_close(self):
@@ -365,6 +372,8 @@ class ChatGuiApp:
         display_users = [u for u in users if u and u != me]
 
         self.users_list.delete(0, tk.END)
+        # 在用户列表里提供一个明确的“广播”入口，便于从私聊切回广播
+        self.users_list.insert(tk.END, self._broadcast_label)
         for u in display_users:
             self.users_list.insert(tk.END, u)
 
