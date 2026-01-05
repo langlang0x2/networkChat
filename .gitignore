@@ -45,3 +45,5 @@ Desktop.ini
 # Project-specific
 # If you store uploads / received files locally, ignore them here.
 # received_files/
+
+*.gz
