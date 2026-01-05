@@ -33,6 +33,7 @@ class ChatController:
         self._voice_chunks = []
         self._voice_stream = None
         self._voice_start_ts = 0.0
+        self._voice_frames = 0
         self._voice_sr = 16000
         self._voice_ch = 1
         
@@ -201,7 +202,8 @@ class ChatController:
         
         self._voice_chunks.clear()
         self._voice_recording = True
-        self._voice_start_ts = time.time()
+        self._voice_start_ts = 0.0
+        self._voice_frames = 0
         
         if self.on_file_status:
             self.on_file_status("录音中... 松开发送")
@@ -210,6 +212,7 @@ class ChatController:
             if self._voice_recording:
                 try:
                     self._voice_chunks.append(bytes(indata))
+                    self._voice_frames += int(frames or 0)
                 except Exception:
                     pass
         
@@ -221,6 +224,8 @@ class ChatController:
                 callback=callback
             )
             self._voice_stream.start()
+            # 以“真正开始采样”的时间作为起点，避免设备启动延迟导致时长虚高
+            self._voice_start_ts = time.time()
             return True
         except Exception as e:
             self._voice_recording = False
@@ -248,7 +253,16 @@ class ChatController:
             if self.on_file_status:
                 self.on_file_status("")
         
-        duration = time.time() - self._voice_start_ts
+        # 用采样帧数计算真实录音时长，比墙钟时间更准确
+        duration = 0.0
+        try:
+            if self._voice_sr > 0 and self._voice_frames > 0:
+                duration = float(self._voice_frames) / float(self._voice_sr)
+        except Exception:
+            duration = 0.0
+
+        if duration <= 0 and self._voice_start_ts:
+            duration = max(0.0, time.time() - self._voice_start_ts)
         
         if not send or duration < 0.3 or not self._voice_chunks:
             self._voice_chunks.clear()
@@ -312,8 +326,10 @@ class ChatController:
     
     def _handle_message(self, msg: Message):
         """处理收到的消息"""
-        # 跳过FILE_END（由file_complete处理）
-        if msg.msg_type == MessageType.FILE_END:
+        # 跳过文件传输相关的展示：
+        # - FILE_START/FILE_END 在 ChatClient 会通过 on_message 回调出来，但本 GUI 以 on_file_complete 的结果为准
+        #   （否则私聊文件/图片会被默认路由到广播会话，造成“出现在广播里”的错觉）。
+        if msg.msg_type in (MessageType.FILE_START, MessageType.FILE_END):
             return
         
         # 确定消息归属的会话
@@ -412,20 +428,21 @@ class ChatController:
         
         # 判断文件类型
         suffix = file_path.suffix.lower()
+        lower_name = (filename or file_path.name or "").lower()
         
-        if suffix == ".wav" or suffix in {".mp3", ".aac", ".flac", ".m4a", ".ogg", ".wma"}:
-            # 语音/音频消息（接收端）：默认按“语音”展示
+        # 语音聊天（Push-to-Talk）：本项目按住录音生成 voice_*.wav
+        if suffix == ".wav" and lower_name.startswith("voice_"):
             duration = self._get_audio_duration(file_path)
             msg = MessageItem(
                 kind="audio",
                 sender=sender,
                 is_me=is_me,
                 audio_path=str(file_path),
-                audio_duration=duration
+                audio_duration=duration,
             )
             self.model.add_message(conv_key, msg)
         
-        elif suffix in {".png", ".gif", ".jpg", ".jpeg"}:
+        elif suffix in {".png", ".gif", ".jpg", ".jpeg", ".bmp", ".webp"}:
             # 图片消息（由前端框架负责加载/预览）
             msg = MessageItem(
                 kind="image",
@@ -435,8 +452,8 @@ class ChatController:
             )
             self.model.add_message(conv_key, msg)
 
-        elif suffix in {".mp4", ".avi", ".mkv", ".mov", ".webm"}:
-            # 音/视频文件（非短语音），展示为 media
+        elif suffix in {".wav", ".mp3", ".aac", ".flac", ".m4a", ".ogg", ".wma", ".mp4", ".avi", ".mkv", ".mov", ".webm"}:
+            # 普通音/视频文件：统一展示为 media（点击用系统默认程序播放）
             msg = MessageItem(
                 kind="media",
                 sender=sender,

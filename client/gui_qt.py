@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import time
 import os
 import shutil
+import re
 from typing import Optional
 
 from PySide6 import QtCore, QtWidgets, QtGui
@@ -49,7 +50,23 @@ class _BubbleFactory:
     MAX_IMAGE_W = 360
     MAX_IMAGE_H = 260
     MAX_TEXT_W = 560
-    MIN_BUBBLE_W = 220
+    MIN_BUBBLE_W = 0
+    BG_ME = "#DCF8C6"   # 我方气泡
+    BG_PEER = "#F1F0F0"  # 对方气泡
+    TEXT_COLOR = "#222222"
+
+    _LONG_TOKEN_RE = re.compile(r"([A-Za-z0-9_./\\\\\-:=?&%+~#@]{40,})")
+
+    @staticmethod
+    def _wrap_long_tokens(text: str) -> str:
+        """给超长连续 token 插入零宽断点，避免 QLabel 无法换行而被裁切。"""
+
+        def _insert_breaks(token: str, step: int = 24) -> str:
+            if len(token) <= step:
+                return token
+            return "\u200b".join(token[i : i + step] for i in range(0, len(token), step))
+
+        return _BubbleFactory._LONG_TOKEN_RE.sub(lambda m: _insert_breaks(m.group(1)), text)
 
     @staticmethod
     def _format_bytes(n: int) -> str:
@@ -75,7 +92,10 @@ class _BubbleFactory:
             "padding: 8px;"
             "}"
         )
-        frame.setMinimumWidth(_BubbleFactory.MIN_BUBBLE_W)
+        # 气泡按内容收缩：不强制最小宽度，并尽量不扩展占满整行
+        if _BubbleFactory.MIN_BUBBLE_W:
+            frame.setMinimumWidth(_BubbleFactory.MIN_BUBBLE_W)
+        frame.setSizePolicy(QtWidgets.QSizePolicy.Policy.Maximum, QtWidgets.QSizePolicy.Policy.Preferred)
         return frame
 
     @staticmethod
@@ -89,6 +109,21 @@ class _BubbleFactory:
         label.setStyleSheet("QLabel { color: #666; font-size: 12px; }")
         lay.addWidget(label)
         lay.addStretch(1)
+        return w
+
+    @staticmethod
+    def time_line(text: str, *, is_me: bool) -> QtWidgets.QWidget:
+        """弱信息时间行：位于气泡上方，不带背景。"""
+        w = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(w)
+        row.setContentsMargins(0, 2, 0, 0)
+        if is_me:
+            row.addStretch(1)
+        label = QtWidgets.QLabel(text)
+        label.setStyleSheet("QLabel { color: #888888; font-size: 11px; }")
+        row.addWidget(label)
+        if not is_me:
+            row.addStretch(1)
         return w
 
     @staticmethod
@@ -108,12 +143,14 @@ class _BubbleFactory:
             name.setStyleSheet("QLabel { color: #888; font-size: 11px; }")
             col.addWidget(name)
 
-        frame = _BubbleFactory._bubble_frame("#E7F9F0" if is_me else "#FFFFFF")
+        frame = _BubbleFactory._bubble_frame(_BubbleFactory.BG_ME if is_me else _BubbleFactory.BG_PEER)
         inner = QtWidgets.QVBoxLayout(frame)
         inner.setContentsMargins(8, 6, 8, 6)
-        label = QtWidgets.QLabel(text)
+        label = QtWidgets.QLabel(_BubbleFactory._wrap_long_tokens(text))
         label.setWordWrap(True)
+        label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         label.setMaximumWidth(_BubbleFactory.MAX_TEXT_W)
+        label.setStyleSheet(f"QLabel {{ color: {_BubbleFactory.TEXT_COLOR}; }}")
         label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
         inner.addWidget(label)
         col.addWidget(frame)
@@ -124,7 +161,7 @@ class _BubbleFactory:
         return w
 
     @staticmethod
-    def image(path: str, is_me: bool, sender: str = "") -> QtWidgets.QWidget:
+    def image(path: str, is_me: bool, sender: str = "", *, show_sender: bool = True) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(w)
         row.setContentsMargins(0, 2, 0, 2)
@@ -134,12 +171,12 @@ class _BubbleFactory:
         col = QtWidgets.QVBoxLayout()
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(2)
-        if (not is_me) and sender:
+        if show_sender and (not is_me) and sender:
             name = QtWidgets.QLabel(sender)
             name.setStyleSheet("QLabel { color: #888; font-size: 11px; }")
             col.addWidget(name)
 
-        frame = _BubbleFactory._bubble_frame("#E7F9F0" if is_me else "#FFFFFF")
+        frame = _BubbleFactory._bubble_frame(_BubbleFactory.BG_ME if is_me else _BubbleFactory.BG_PEER)
         inner = QtWidgets.QVBoxLayout(frame)
         inner.setContentsMargins(8, 6, 8, 6)
 
@@ -155,6 +192,7 @@ class _BubbleFactory:
             label.setPixmap(pix)
         else:
             label.setText("[图片]")
+            label.setStyleSheet(f"QLabel {{ color: {_BubbleFactory.TEXT_COLOR}; }}")
         inner.addWidget(label)
         col.addWidget(frame)
 
@@ -164,36 +202,7 @@ class _BubbleFactory:
         return w
 
     @staticmethod
-    def audio(duration: float, on_play, is_me: bool, sender: str = "") -> QtWidgets.QWidget:
-        w = QtWidgets.QWidget()
-        row = QtWidgets.QHBoxLayout(w)
-        row.setContentsMargins(0, 2, 0, 2)
-        if is_me:
-            row.addStretch(1)
-
-        col = QtWidgets.QVBoxLayout()
-        col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(2)
-        if (not is_me) and sender:
-            name = QtWidgets.QLabel(sender)
-            name.setStyleSheet("QLabel { color: #888; font-size: 11px; }")
-            col.addWidget(name)
-
-        frame = _BubbleFactory._bubble_frame("#E7F9F0" if is_me else "#FFFFFF")
-        inner = QtWidgets.QHBoxLayout(frame)
-        inner.setContentsMargins(8, 6, 8, 6)
-        btn = QtWidgets.QPushButton(f"播放 ({duration:.1f}s)" if duration else "播放")
-        btn.clicked.connect(on_play)
-        inner.addWidget(btn)
-        col.addWidget(frame)
-
-        row.addLayout(col)
-        if not is_me:
-            row.addStretch(1)
-        return w
-
-    @staticmethod
-    def file(time_str: str, filename: str, size: int, on_download, is_me: bool, sender: str = "", *, show_sender: bool = True) -> QtWidgets.QWidget:
+    def audio(duration: float, on_play, is_me: bool, sender: str = "", *, show_sender: bool = True) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(w)
         row.setContentsMargins(0, 2, 0, 2)
@@ -208,15 +217,45 @@ class _BubbleFactory:
             name.setStyleSheet("QLabel { color: #888; font-size: 11px; }")
             col.addWidget(name)
 
-        frame = _BubbleFactory._bubble_frame("#E7F9F0" if is_me else "#FFFFFF")
+        frame = _BubbleFactory._bubble_frame(_BubbleFactory.BG_ME if is_me else _BubbleFactory.BG_PEER)
+        inner = QtWidgets.QHBoxLayout(frame)
+        inner.setContentsMargins(8, 6, 8, 6)
+        btn = QtWidgets.QPushButton(f"播放 ({duration:.1f}s)" if duration else "播放")
+        btn.clicked.connect(on_play)
+        inner.addWidget(btn)
+        col.addWidget(frame)
+
+        row.addLayout(col)
+        if not is_me:
+            row.addStretch(1)
+        return w
+
+    @staticmethod
+    def file(filename: str, size: int, on_download, is_me: bool, sender: str = "", *, show_sender: bool = True) -> QtWidgets.QWidget:
+        w = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(w)
+        row.setContentsMargins(0, 2, 0, 2)
+        if is_me:
+            row.addStretch(1)
+
+        col = QtWidgets.QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(2)
+        if show_sender and (not is_me) and sender:
+            name = QtWidgets.QLabel(sender)
+            name.setStyleSheet("QLabel { color: #888; font-size: 11px; }")
+            col.addWidget(name)
+
+        frame = _BubbleFactory._bubble_frame(_BubbleFactory.BG_ME if is_me else _BubbleFactory.BG_PEER)
         inner = QtWidgets.QVBoxLayout(frame)
         inner.setContentsMargins(8, 6, 8, 6)
 
         size_str = _BubbleFactory._format_bytes(size) if size else ""
-        title = f"{time_str}  📎 {filename}" + (f" ({size_str})" if size_str else "")
+        title = f"文件：{filename}" + (f" ({size_str})" if size_str else "")
         label = QtWidgets.QLabel(title)
         label.setWordWrap(True)
         label.setMaximumWidth(_BubbleFactory.MAX_TEXT_W)
+        label.setStyleSheet(f"QLabel {{ color: {_BubbleFactory.TEXT_COLOR}; }}")
         inner.addWidget(label)
 
         btn_row = QtWidgets.QHBoxLayout()
@@ -233,7 +272,7 @@ class _BubbleFactory:
         return w
 
     @staticmethod
-    def media(time_str: str, filename: str, on_play, is_me: bool, sender: str = "", *, show_sender: bool = True) -> QtWidgets.QWidget:
+    def media(filename: str, on_play, is_me: bool, sender: str = "", *, show_sender: bool = True) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(w)
         row.setContentsMargins(0, 2, 0, 2)
@@ -248,13 +287,14 @@ class _BubbleFactory:
             name.setStyleSheet("QLabel { color: #888; font-size: 11px; }")
             col.addWidget(name)
 
-        frame = _BubbleFactory._bubble_frame("#E7F9F0" if is_me else "#FFFFFF")
+        frame = _BubbleFactory._bubble_frame(_BubbleFactory.BG_ME if is_me else _BubbleFactory.BG_PEER)
         inner = QtWidgets.QHBoxLayout(frame)
         inner.setContentsMargins(8, 6, 8, 6)
 
-        label = QtWidgets.QLabel(f"{time_str}  🎵 {filename}")
+        label = QtWidgets.QLabel(f"音/视频：{filename}")
         label.setWordWrap(True)
         label.setMaximumWidth(_BubbleFactory.MAX_TEXT_W)
+        label.setStyleSheet(f"QLabel {{ color: {_BubbleFactory.TEXT_COLOR}; }}")
         inner.addWidget(label, 1)
 
         btn = QtWidgets.QPushButton("Play")
@@ -294,6 +334,17 @@ class ModernChatQt(QtWidgets.QMainWindow):
 
         self._build_ui(default_host, default_port, default_username)
         self._set_connected(False)
+
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt API)
+        if obj is getattr(self, "input_edit", None) and event.type() == QtCore.QEvent.Type.KeyPress:
+            key = event.key()
+            if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter):
+                # Shift+Enter: 换行；Enter: 发送
+                if event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier:
+                    return False
+                self._on_send_clicked()
+                return True
+        return super().eventFilter(obj, event)
 
     # ===== UI build =====
 
@@ -376,7 +427,9 @@ class ModernChatQt(QtWidgets.QMainWindow):
         self.chat_scroll = QtWidgets.QScrollArea()
         self.chat_scroll.setWidgetResizable(True)
         self.chat_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.chat_scroll.setStyleSheet("QScrollArea { background: #F5F5F5; border: none; }")
         self.chat_container = QtWidgets.QWidget()
+        self.chat_container.setStyleSheet("QWidget { background: #F5F5F5; }")
         self.chat_layout = QtWidgets.QVBoxLayout(self.chat_container)
         self.chat_layout.setContentsMargins(8, 8, 8, 8)
         self.chat_layout.setSpacing(4)
@@ -394,22 +447,22 @@ class ModernChatQt(QtWidgets.QMainWindow):
         tools_row.setContentsMargins(0, 0, 0, 0)
         tools_row.setSpacing(6)
 
-        self.file_btn = QtWidgets.QPushButton("📎")
-        self.file_btn.setToolTip("发送文件")
+        self.file_btn = QtWidgets.QPushButton("文件")
+        self.file_btn.setToolTip("发送任意文件")
         self.file_btn.clicked.connect(self._on_send_file_clicked)
         tools_row.addWidget(self.file_btn)
 
-        self.image_btn = QtWidgets.QPushButton("🖼️")
-        self.image_btn.setToolTip("发送图片")
+        self.image_btn = QtWidgets.QPushButton("图片")
+        self.image_btn.setToolTip("发送图片文件")
         self.image_btn.clicked.connect(self._on_send_image_clicked)
         tools_row.addWidget(self.image_btn)
 
-        self.media_btn = QtWidgets.QPushButton("🎵")
-        self.media_btn.setToolTip("发送音/视频")
+        self.media_btn = QtWidgets.QPushButton("音/视频")
+        self.media_btn.setToolTip("发送音频或视频文件")
         self.media_btn.clicked.connect(self._on_send_media_clicked)
         tools_row.addWidget(self.media_btn)
 
-        self.voice_btn = QtWidgets.QPushButton("🎤")
+        self.voice_btn = QtWidgets.QPushButton("语音")
         self.voice_btn.setToolTip("按住录音，松开发送")
         self.voice_btn.pressed.connect(self._on_voice_pressed)
         self.voice_btn.released.connect(self._on_voice_released)
@@ -422,6 +475,7 @@ class ModernChatQt(QtWidgets.QMainWindow):
         self.input_edit.setPlaceholderText("输入文字消息…")
         self.input_edit.setAcceptRichText(False)
         self.input_edit.setFixedHeight(90)
+        self.input_edit.installEventFilter(self)
         input_area_layout.addWidget(self.input_edit, 1)
 
         send_row = QtWidgets.QHBoxLayout()
@@ -671,6 +725,14 @@ class ModernChatQt(QtWidgets.QMainWindow):
             self._clear_chat_widgets()
             return
 
+        # 是否应滚动到底部：
+        # - 用户本来就在底部（允许跟随新消息）
+        # - 或者最后一条消息是自己发的（发送后强制看到最新消息）
+        bar = self.chat_scroll.verticalScrollBar()
+        was_at_bottom = bar.value() >= max(0, bar.maximum() - 20)
+        last_is_me = bool(conv.messages and getattr(conv.messages[-1], "is_me", False))
+        should_scroll = was_at_bottom or last_is_me
+
         if conv.key == "all":
             self.chat_title.setText("会话：广播")
         else:
@@ -678,43 +740,54 @@ class ModernChatQt(QtWidgets.QMainWindow):
 
         self._clear_chat_widgets()
         is_private = (conv.key != "all")
+        last_minute_key: str | None = None
         for m in conv.messages:
             sender = m.sender or ""
-            time_str = time.strftime("%H:%M:%S", time.localtime(getattr(m, "timestamp", 0) or 0))
+            time_str = time.strftime("%H:%M", time.localtime(getattr(m, "timestamp", 0) or 0))
             if m.kind == "system":
                 self._add_chat_widget(_BubbleFactory.system(m.text))
             elif m.kind == "text":
-                # 私聊：只显示“时间 + 内容”，不显示 [..] 用户(私聊)： 这种格式
-                text = f"{time_str}  {m.text}" if is_private else f"{time_str}  {m.text}"
+                if time_str and time_str != last_minute_key:
+                    self._add_chat_widget(_BubbleFactory.time_line(time_str, is_me=m.is_me))
+                    last_minute_key = time_str
                 self._add_chat_widget(
                     _BubbleFactory.text(
-                        text,
+                        m.text,
                         is_me=m.is_me,
                         sender=sender,
                         show_sender=(not is_private),
                     )
                 )
             elif m.kind == "image":
+                if time_str and time_str != last_minute_key:
+                    self._add_chat_widget(_BubbleFactory.time_line(time_str, is_me=m.is_me))
+                    last_minute_key = time_str
                 if m.image_path:
-                    self._add_chat_widget(_BubbleFactory.image(m.image_path, is_me=m.is_me, sender=sender))
+                    self._add_chat_widget(_BubbleFactory.image(m.image_path, is_me=m.is_me, sender=sender, show_sender=(not is_private)))
                 else:
-                    self._add_chat_widget(_BubbleFactory.text(f"{time_str}  [图片]", is_me=m.is_me, sender=sender, show_sender=(not is_private)))
+                    self._add_chat_widget(_BubbleFactory.text("[图片]", is_me=m.is_me, sender=sender, show_sender=(not is_private)))
             elif m.kind == "audio":
+                if time_str and time_str != last_minute_key:
+                    self._add_chat_widget(_BubbleFactory.time_line(time_str, is_me=m.is_me))
+                    last_minute_key = time_str
                 self._add_chat_widget(
                     _BubbleFactory.audio(
                         duration=m.audio_duration,
                         on_play=lambda _=None, p=m.audio_path: self.controller.play_audio(p),
                         is_me=m.is_me,
                         sender=sender,
+                        show_sender=(not is_private),
                     )
                 )
             elif m.kind == "file":
+                if time_str and time_str != last_minute_key:
+                    self._add_chat_widget(_BubbleFactory.time_line(time_str, is_me=m.is_me))
+                    last_minute_key = time_str
                 filename = getattr(m, "file_name", "") or os.path.basename(getattr(m, "file_path", "") or "")
                 size = int(getattr(m, "file_size", 0) or 0)
                 path = getattr(m, "file_path", "")
                 self._add_chat_widget(
                     _BubbleFactory.file(
-                        time_str,
                         filename,
                         size,
                         on_download=lambda _=None, p=path, n=filename: self._download_file(p, n),
@@ -724,11 +797,13 @@ class ModernChatQt(QtWidgets.QMainWindow):
                     )
                 )
             elif m.kind == "media":
+                if time_str and time_str != last_minute_key:
+                    self._add_chat_widget(_BubbleFactory.time_line(time_str, is_me=m.is_me))
+                    last_minute_key = time_str
                 filename = getattr(m, "file_name", "") or os.path.basename(getattr(m, "file_path", "") or "")
                 path = getattr(m, "file_path", "")
                 self._add_chat_widget(
                     _BubbleFactory.media(
-                        time_str,
                         filename,
                         on_play=lambda _=None, p=path: self.controller.open_file(p, missing_msg="媒体文件不存在", fail_prefix="无法播放"),
                         is_me=m.is_me,
@@ -737,10 +812,15 @@ class ModernChatQt(QtWidgets.QMainWindow):
                     )
                 )
             else:
-                self._add_chat_widget(_BubbleFactory.text(f"{time_str}  {m.text}", is_me=m.is_me, sender=sender, show_sender=(not is_private)))
+                if time_str and time_str != last_minute_key:
+                    self._add_chat_widget(_BubbleFactory.time_line(time_str, is_me=m.is_me))
+                    last_minute_key = time_str
+                self._add_chat_widget(_BubbleFactory.text(m.text, is_me=m.is_me, sender=sender, show_sender=(not is_private)))
 
-        # scroll to bottom
-        QtCore.QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        # scroll to bottom (after layout settles)
+        if should_scroll:
+            QtCore.QTimer.singleShot(0, self._scroll_chat_to_bottom)
+            QtCore.QTimer.singleShot(30, self._scroll_chat_to_bottom)
 
     def _clear_chat_widgets(self):
         # keep the final stretch
@@ -754,6 +834,11 @@ class ModernChatQt(QtWidgets.QMainWindow):
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, w)
 
     def _scroll_chat_to_bottom(self):
+        try:
+            self.chat_container.adjustSize()
+            QtWidgets.QApplication.processEvents()
+        except Exception:
+            pass
         bar = self.chat_scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
 
